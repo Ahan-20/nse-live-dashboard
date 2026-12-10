@@ -192,7 +192,7 @@ class KiteProvider(IntradayProvider):
         return toks.get(symbol)
 
     # Kite interval labels differ from ours
-    _KITE_TF = {"15m": "15minute", "1h": "60minute"}
+    _KITE_TF = {"5m": "5minute", "15m": "15minute", "1h": "60minute"}
 
     def get_candles(self, symbol, tf, days=30):
         if tf not in self._KITE_TF:

@@ -17,6 +17,7 @@ Outside hours NSE returns the last close, so the page still fills in.
 """
 
 import os
+import math
 import json
 import time
 import datetime
@@ -768,9 +769,9 @@ def cached_tradefinder(universe):
 
 
 # ── Bull Put Spread setup screener ───────────────────────────────────
-# Implements the documented 10-step funnel (steps 1-5 automated; steps 7-9 need
-# the option chain, which NSE blocks from datacenter IPs — so those become
-# "open in Sensibull / NSE option chain" manual links).
+# Abhishek's method: sector > 2 % → top 3 per sector → F&O gainer → daily
+# 200 EMA / VWAP / Supertrend → IV% > 60 → VIX rising → sell the highest-Put-OI
+# strike at Δ 20–25 below Max Pain → hedge 2 strikes lower → 15/5-min entry.
 try:
     with open(os.path.join(HERE, "fo_list.json")) as _f:
         FO_LIST = set(json.load(_f))
@@ -784,239 +785,299 @@ except Exception:
 
 
 _bullput_cache = {"t": 0.0, "data": None}
+_bp_scan = {"t": 0.0, "data": None}       # sector → top-3 scan, refreshed every 30 min
+BP_RESCAN_S = 1800
+BP_SECTOR_MIN = 2.0                       # sector index must be up > 2 %
+BP_IVP_MIN = 60                           # IV percentile must be > 60
+BP_SELL_DELTA = (0.20, 0.25)
+BP_HEDGE_DELTA = (0.10, 0.15)
+BP_PUT_OVER_CALL = 1.4                    # Put OI ≥ 1.4 × Call OI at sell strike (e.g. 10 L vs 7 L)
+_SECTOR_INDEX = {"Nifty Healthcare": "NIFTY HEALTHCARE INDEX"}
 
 
-def _stock_daily_indicators(sym):
-    """Returns dict with last close, 200 EMA, EMA slope%, ADX(14) — or None."""
-    try:
-        bars = bt.load(sym)
-        if len(bars) < 250:
-            return None
-        h = [b["h"] for b in bars]; l = [b["l"] for b in bars]; c = [b["c"] for b in bars]
-        e200 = bt.ema(c, 200)
-        adx = bt.adx(h, l, c, 14)
-        slope = bt.slope_pct(e200, 5)
-        return {"close": c[-1], "ema200": e200[-1],
-                "slope_pct": slope[-1], "adx": adx[-1]}
-    except Exception:
+def _sector_index_name(sector):
+    return _SECTOR_INDEX.get(sector, sector.upper())
+
+
+# ── option maths (Black-Scholes, r = 6.5 %, no dividend) ─────────────
+def _ncdf(x):
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def _bs_put(s, k, t, v, r=0.065):
+    d1 = (math.log(s / k) + (r + v * v / 2) * t) / (v * math.sqrt(t))
+    d2 = d1 - v * math.sqrt(t)
+    return k * math.exp(-r * t) * _ncdf(-d2) - s * _ncdf(-d1), _ncdf(-d1)
+
+
+def _put_iv_delta(s, k, t, price):
+    """(iv, |Δ|) of a put from its LTP by bisection, or (None, None)."""
+    if not (s > 0 and k > 0 and t > 0 and price > 0):
+        return None, None
+    lo, hi = 0.01, 3.0
+    if _bs_put(s, k, t, hi)[0] < price or _bs_put(s, k, t, lo)[0] > price:
+        return None, None
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if _bs_put(s, k, t, mid)[0] < price: lo = mid
+        else: hi = mid
+    v = (lo + hi) / 2
+    return v, _bs_put(s, k, t, v)[1]
+
+
+def _years_to(expiry):
+    end = datetime.datetime.fromisoformat(expiry + " 15:30:00")
+    return max((end - datetime.datetime.now()).total_seconds(), 3600) / (365 * 86400)
+
+
+# ── per-stock IV history → IV percentile ─────────────────────────────
+def _stock_ivp(sym, atm_iv, window_days=252):
+    """Record today's ATM IV and return (pct or None, detail). Needs 30 days."""
+    today = datetime.date.today().isoformat()
+    con = _iv_db()
+    con.execute("CREATE TABLE IF NOT EXISTS iv_stock(date TEXT, underlying TEXT, "
+                "atm_iv REAL, PRIMARY KEY(date, underlying))")
+    con.execute("INSERT OR REPLACE INTO iv_stock VALUES (?,?,?)", (today, sym, atm_iv))
+    con.commit()
+    past = [r[0] for r in con.execute(
+        "SELECT atm_iv FROM iv_stock WHERE underlying=? AND date<? ORDER BY date DESC LIMIT ?",
+        (sym, today, window_days))]
+    con.close()
+    if len(past) < 30:
+        return None, f"IV {atm_iv*100:.1f}% · collecting history {len(past)}/30 days — check IV% on Sensibull"
+    pct = 100 * sum(1 for v in past if v < atm_iv) / len(past)
+    return pct, f"IV% {pct:.0f} (IV {atm_iv*100:.1f}%, {len(past)}d)"
+
+
+# ── daily chart gates: 200 EMA · VWAP · Supertrend(10,3) ─────────────
+def _supertrend_green(h, l, c, n=10, m=3):
+    a = bt.atr(h, l, c, n)
+    fu = fd = None
+    up = True
+    for i in range(len(c)):
+        mid = (h[i] + l[i]) / 2
+        bu, bd = mid - m * a[i], mid + m * a[i]
+        if fu is None:
+            fu, fd = bu, bd
+            continue
+        fu = bu if (bu > fu or c[i - 1] < fu) else fu
+        fd = bd if (bd < fd or c[i - 1] > fd) else fd
+        if up and c[i] < fu: up = False
+        elif not up and c[i] > fd: up = True
+    return up, (fu if up else fd)
+
+
+def _bp_daily(sym, q):
+    """q = live quote {ltp, high, low, vwap}. Today's bar is appended provisionally."""
+    bars = bt.load(sym)
+    if len(bars) < 210:
         return None
-
-
-def _bullput_verify_from_chain(symbol, spot):
-    """Auto-compute the 4 flowchart checklist items from a live Kite option chain.
-    Returns {mp, delta, put_wall, call_wall} — each a dict with {ok, detail}."""
-    chain = INTRADAY.option_chain(symbol)
-    if not chain or not chain.get("strikes"):
-        return None
-    strikes = chain["strikes"]
-    max_pain = chain.get("max_pain", 0)
-    cmp_ = chain.get("spot") or spot
-
-    # (7) Max Pain ≥ CMP  → market makers benefit from price staying up/rising
-    mp_ok = max_pain >= cmp_
-    mp_detail = (f"Max Pain {int(max_pain)} vs CMP {int(cmp_)} "
-                 f"({int(max_pain - cmp_):+d})")
-
-    # (8) Sell PE Δ 0.20-0.30  → find a PE strike with abs(Δ) in that range.
-    #     Uses put-call parity approximation from OTM PE prices:
-    #       For a PE below spot, if strike moves up by 1, PE gains ~|Δ|.
-    #     Cleaner: use the strike whose PE LTP suggests it's about 20-30% OTM.
-    #     Delta ≈ 0.25 for a PE roughly 1 ATR below spot on typical F&O expiries.
-    #     We approximate by picking the strike between 92-96% of spot (delta band
-    #     for 20-30 days to expiry).
-    tgt_lo = cmp_ * 0.92
-    tgt_hi = cmp_ * 0.96
-    delta_pe = None
-    for r in strikes:
-        s = r["strike"]
-        if tgt_lo <= s <= tgt_hi and r.get("pe") and r["pe"].get("ltp", 0) > 0:
-            delta_pe = s
-            break
-    delta_ok = delta_pe is not None
-    delta_detail = (f"~Δ 0.20-0.30 PE strike ≈ {int(delta_pe)}"
-                    if delta_pe else "no PE strike in the 92-96% band with liquid LTP")
-
-    # (9a) Put OI wall near sell strike  → a big Put-OI strike within 3% of it
-    put_wall_ok = False
-    put_wall_detail = "no Put OI wall near sell strike"
-    if delta_pe is not None:
-        put_ois = [(r["strike"], (r.get("pe") or {}).get("oi", 0))
-                   for r in strikes if r["strike"] <= cmp_]
-        if put_ois:
-            biggest = max(put_ois, key=lambda x: x[1])
-            median = sorted(o for _, o in put_ois if o > 0)
-            med = median[len(median) // 2] if median else 0
-            near = abs(biggest[0] - delta_pe) / delta_pe <= 0.03
-            strong = med > 0 and biggest[1] > 2 * med
-            put_wall_ok = near and strong
-            put_wall_detail = (f"biggest Put OI @ {int(biggest[0])} "
-                               f"({biggest[1]:,}) — "
-                               f"{'near' if near else 'far from'} sell strike {int(delta_pe)}")
-
-    # (9b) Call OI NOT stacked above CMP  → total Call OI above CMP should NOT
-    #      dominate total Call OI below. If it does, there's overhead resistance.
-    calls_above = sum((r.get("ce") or {}).get("oi", 0)
-                      for r in strikes if r["strike"] > cmp_)
-    calls_below = sum((r.get("ce") or {}).get("oi", 0)
-                      for r in strikes if r["strike"] <= cmp_)
-    total_calls = calls_above + calls_below
-    if total_calls == 0:
-        call_ok = False
-        call_detail = "no Call OI data"
-    else:
-        ratio = calls_above / total_calls
-        # Healthy = calls balanced or leaning below CMP (no overhead ceiling).
-        # If >60% of Call OI is stacked above CMP, that's a bearish overhead.
-        call_ok = ratio < 0.60
-        call_detail = (f"{int(ratio*100)}% of Call OI is above CMP "
-                       f"({'stacked overhead' if not call_ok else 'not overhead-heavy'})")
-
+    h = [b["h"] for b in bars]; l = [b["l"] for b in bars]; c = [b["c"] for b in bars]
+    if bars[-1]["dt"] != datetime.date.today().isoformat():
+        h.append(max(q["high"] or q["ltp"], q["ltp"])); l.append(min(q["low"] or q["ltp"], q["ltp"])); c.append(q["ltp"])
+    e200 = bt.ema(c, 200)[-1]
+    st_up, st_line = _supertrend_green(h, l, c)
+    vwap = q.get("vwap")
     return {
-        "mp":        {"ok": mp_ok,        "detail": mp_detail},
-        "delta":     {"ok": delta_ok,     "detail": delta_detail},
-        "put_wall":  {"ok": put_wall_ok,  "detail": put_wall_detail},
-        "call_wall": {"ok": call_ok,      "detail": call_detail},
+        "ema200": round(e200, 2), "above_ema": c[-1] > e200,
+        "vwap": round(vwap, 2) if vwap else None,
+        "above_vwap": (c[-1] > vwap) if vwap else None,
+        "st_line": round(st_line, 2), "st_green": st_up,
     }
 
 
-def build_bullput():
-    all_idx = nse_get("/api/allIndices")
-    by_name = {r.get("index"): float(r.get("percentChange", 0))
-               for r in all_idx.get("data", [])}
-    nifty50_chg = by_name.get("NIFTY 50", 0)
+# ── option-chain checks: sell leg, hedge leg, Max Pain, Call ceiling ─
+def _bp_chain(sym, spot):
+    chain = INTRADAY.option_chain(sym)
+    if not chain or not chain.get("strikes"):
+        return None
+    spot = chain.get("spot") or spot
+    t = _years_to(chain["expiry"])
+    rows = sorted(chain["strikes"], key=lambda r: r["strike"])
+    ks = [r["strike"] for r in rows]
 
-    sensex_data = None
-    try:
-        sensex_data = fetch_sensex()
-    except Exception:
-        pass
-    sensex_chg = None
-    if sensex_data:
+    def pe(r): return r.get("pe") or {}
+    def ce(r): return r.get("ce") or {}
+    def delta(r): return _put_iv_delta(spot, r["strike"], t, pe(r).get("ltp", 0))[1]
+
+    atm = min(rows, key=lambda r: abs(r["strike"] - spot))
+    atm_iv = _put_iv_delta(spot, atm["strike"], t, pe(atm).get("ltp", 0))[0]
+
+    below = [r for r in rows if r["strike"] < spot and pe(r).get("oi", 0) > 0]
+    if not below:
+        return {"error": "no Put OI below spot"}
+    sell = max(below, key=lambda r: pe(r)["oi"])               # highest Put OI
+    sd = delta(sell)
+    p_oi, c_oi = pe(sell).get("oi", 0), ce(sell).get("oi", 0)
+    mp = chain.get("max_pain") or 0
+
+    i = ks.index(sell["strike"])
+    buy = rows[i - 2] if i >= 2 else None                      # skip one strike
+    bd = delta(buy) if buy else None
+    alt = [(r, delta(r)) for r in rows[:i]]
+    alt = [(r, d) for r, d in alt if d and BP_HEDGE_DELTA[0] <= d <= BP_HEDGE_DELTA[1]]
+    alt = min(alt, key=lambda x: abs(x[1] - sum(BP_HEDGE_DELTA) / 2))[0]["strike"] if alt else None
+
+    calls_above = sum(ce(r).get("oi", 0) for r in rows if r["strike"] > spot)
+    calls_all = sum(ce(r).get("oi", 0) for r in rows)
+    ratio = calls_above / calls_all if calls_all else 1
+
+    credit = (pe(sell).get("ltp", 0) - pe(buy).get("ltp", 0)) if buy else None
+    return {
+        "expiry": chain["expiry"], "atm_iv": atm_iv, "max_pain": mp,
+        "sell": {"strike": sell["strike"], "ltp": pe(sell).get("ltp", 0),
+                 "delta": round(sd, 3) if sd else None, "put_oi": p_oi, "call_oi": c_oi},
+        "buy": ({"strike": buy["strike"], "ltp": pe(buy).get("ltp", 0),
+                 "delta": round(bd, 3) if bd else None} if buy else None),
+        "buy_alt_delta_strike": alt,
+        "credit": round(credit, 2) if credit is not None else None,
+        "checks": {
+            "delta":   {"ok": bool(sd and BP_SELL_DELTA[0] <= sd <= BP_SELL_DELTA[1]),
+                        "detail": f"highest Put OI strike {int(sell['strike'])} has Δ {sd:.2f}" if sd
+                                  else f"no Δ for {int(sell['strike'])} (no LTP)"},
+            "put_oi":  {"ok": c_oi == 0 and p_oi > 0 or (c_oi > 0 and p_oi >= BP_PUT_OVER_CALL * c_oi),
+                        "detail": f"Put OI {p_oi:,} vs Call OI {c_oi:,} at {int(sell['strike'])}"},
+            "max_pain": {"ok": mp > sell["strike"],
+                         "detail": f"Max Pain {int(mp)} vs sell {int(sell['strike'])}"},
+            "ceiling": {"ok": ratio < 0.60,
+                        "detail": f"{int(ratio*100)}% of Call OI above CMP"},
+        },
+    }
+
+
+# ── entry trigger: first 15-min high → 5-min break → pullback → turn up ─
+def _bp_entry(sym):
+    today = datetime.date.today().isoformat()
+    b15 = [b for b in INTRADAY.get_candles(sym, "15m", days=3) if b["dt"].startswith(today)]
+    if not b15:
+        return {"state": "WAIT", "detail": "first 15-min candle not formed"}
+    hi, lo = b15[0]["h"], b15[0]["l"]
+    b5 = [b for b in INTRADAY.get_candles(sym, "5m", days=3)
+          if b["dt"].startswith(today) and b["dt"][11:16] >= "09:30"]
+    state, at = "WAIT_BREAK", None
+    for i, b in enumerate(b5):
+        if state == "WAIT_BREAK" and b["c"] > hi:
+            state, at = "WAIT_PULLBACK", b["dt"][11:16]
+        elif state == "WAIT_PULLBACK" and b["l"] <= hi:
+            state, at = "WAIT_TURN", b["dt"][11:16]
+        elif state == "WAIT_TURN" and b["c"] > hi and b["c"] > b5[i - 1]["h"]:
+            state, at = "ENTRY", b["dt"][11:16]
+            break
+    text = {"WAIT_BREAK": f"waiting for 5-min close above {hi}",
+            "WAIT_PULLBACK": f"broke {hi} at {at} · waiting for pullback to it",
+            "WAIT_TURN": f"pulled back to {hi} at {at} · waiting to turn up",
+            "ENTRY": f"ENTER — turned up above {hi} at {at}"}[state]
+    return {"state": state, "hi15": hi, "lo15": lo, "at": at, "detail": text}
+
+
+def _kite_quotes(syms):
+    """{sym: {ltp, pct, high, low, vwap}} from Kite, or {} when Kite is off."""
+    if not (syms and INTRADAY and getattr(INTRADAY, "enabled", False) and hasattr(INTRADAY, "_get")):
+        return {}
+    out = {}
+    syms = list(syms)
+    for i in range(0, len(syms), 400):
+        qs = "&".join("i=" + urllib.parse.quote("NSE:" + s) for s in syms[i:i + 400])
         try:
-            sensex_chg = float(sensex_data["chg"].replace("%", "").replace("+", ""))
+            data = INTRADAY._get("/quote?" + qs).get("data") or {}
         except Exception:
-            sensex_chg = None
+            continue
+        for k, q in data.items():
+            prev = (q.get("ohlc") or {}).get("close") or 0
+            ltp = q.get("last_price") or 0
+            out[k.split(":", 1)[1]] = {
+                "ltp": ltp, "pct": (ltp - prev) / prev * 100 if prev else 0,
+                "high": (q.get("ohlc") or {}).get("high"), "low": (q.get("ohlc") or {}).get("low"),
+                "vwap": q.get("average_price") or None}
+    return out
 
-    # STEP 1: Market bias gate — both Sensex & Nifty must be positive.
-    market_ok = (nifty50_chg > 0) and (sensex_chg is not None and sensex_chg > 0)
 
-    # STEP 3: Sector strength — find sectors > 0.5%, mark "strong" if > 1%.
-    strong_sectors = {disp for disp, ch in (
-        (r.get("index"), float(r.get("percentChange", 0)))
-        for r in all_idx.get("data", []))
-        if disp and ch > 1.0 and disp.startswith("NIFTY") and disp != "NIFTY 50"}
+def _bp_sector_scan(by_name):
+    """Steps 1–3: sectors > 2 % → top 3 stocks each by % → F&O gainer check."""
+    gainers = nse_get("/api/live-analysis-variations?index=gainers").get("FOSec", {}).get("data", [])
+    losers = nse_get("/api/live-analysis-variations?index=loosers").get("FOSec", {}).get("data", [])
+    fo_gainers = {r.get("symbol") for r in gainers}
+    live = {r["symbol"]: {"ltp": float(r.get("ltp") or 0), "pct": float(r.get("perChange") or 0),
+                          "high": r.get("high_price"), "low": r.get("low_price"), "vwap": None}
+            for r in gainers + losers if r.get("symbol")}
 
-    # STEP 2: gainers from F&O bucket of live-analysis-variations
-    def variations(kind, bucket):
-        d = nse_get("/api/live-analysis-variations?index=" + kind)
-        return (d.get(bucket) or {}).get("data", [])
+    sectors = sorted({s for v in SECTOR_MAP.values() for s in v})
+    strong = [(s, by_name[_sector_index_name(s)]) for s in sectors
+              if by_name.get(_sector_index_name(s), 0) > BP_SECTOR_MIN]
+    members = {s: [sym for sym, secs in SECTOR_MAP.items() if s in secs] for s, _ in strong}
+    live.update(_kite_quotes({m for ms in members.values() for m in ms}))
 
-    fo_gainers = variations("gainers", "FOSec")
-    nifty50_gainers_set = {s.get("symbol") for s in variations("gainers", "NIFTY")}
-    fo_gainers_set = {s.get("symbol") for s in fo_gainers}
+    picks = []
+    for s, sch in sorted(strong, key=lambda x: -x[1]):
+        ranked = sorted((m for m in members[s] if m in live), key=lambda m: -live[m]["pct"])[:3]
+        for rank, sym in enumerate(ranked, 1):
+            picks.append({"symbol": sym, "sector": s, "sector_chg": round(sch, 2),
+                          "rank": rank, "fo_gainer": sym in fo_gainers})
+    return {"t": time.time(), "strong": [(s, round(c, 2)) for s, c in strong], "picks": picks,
+            "fo_gainers": fo_gainers, "live": live}
+
+
+def build_bullput(force=False):
+    all_idx = nse_get("/api/allIndices")
+    by_name = {r.get("index"): float(r.get("percentChange", 0)) for r in all_idx.get("data", [])}
+    vix = next((r for r in all_idx.get("data", []) if r.get("index") == "INDIA VIX"), {})
+    vix_chg = float(vix.get("percentChange") or 0)
+    vix_ok = vix_chg > 0
+
+    now = time.time()
+    if force or not _bp_scan["data"] or now - _bp_scan["data"]["t"] >= BP_RESCAN_S:
+        _bp_scan["data"] = _bp_sector_scan(by_name)
+    scan = _bp_scan["data"]
+    live = dict(scan["live"])
+    live.update(_kite_quotes({p["symbol"] for p in scan["picks"]}))   # fresh LTP + VWAP
+    kite_on = bool(INTRADAY and getattr(INTRADAY, "enabled", False) and hasattr(INTRADAY, "option_chain"))
 
     rows = []
-    for s in fo_gainers:
-        sym = s.get("symbol")
-        if not sym:
-            continue
-        ch = float(s.get("perChange", 0))
-        if ch <= 0:                    # we only want upside momentum for Bull Put
-            continue
-        ltp = float(s.get("ltp", 0) or 0)
-
-        # STEP 4: F&O universe matching (out of 4) — F&O member, F&O gainer,
-        # in Nifty 50 gainers (optional), part of a strong sector.
-        sectors = SECTOR_MAP.get(sym, [])
-        sector_chgs = [(d, by_name.get(d.upper())) for d in sectors
-                       if by_name.get(d.upper()) is not None]
-        rep_sector = max(sector_chgs, key=lambda x: x[1]) if sector_chgs else None
-        in_strong_sector = rep_sector and rep_sector[0] in strong_sectors
-
-        match_filters = {
-            "fo": sym in FO_LIST,
-            "fo_gainer": sym in fo_gainers_set,
-            "nifty50_gainer": sym in nifty50_gainers_set,
-            "strong_sector": bool(in_strong_sector),
-        }
-        match_score = sum(match_filters.values())
-
-        # STEP 5: Daily timeframe confirmation — price > 200 EMA, EMA rising, ADX
-        ind = _stock_daily_indicators(sym)
-        if not ind:
-            daily = {"ok": False, "reason": "no data"}
-            daily_pass = False
-        else:
-            above = ind["close"] > ind["ema200"]
-            rising = ind["slope_pct"] > 0
-            trending = ind["adx"] > 20
-            daily_pass = above and rising and trending
-            daily = {
-                "ok": True, "close": round(ind["close"], 2),
-                "ema200": round(ind["ema200"], 2),
-                "above_ema": above, "rising_ema": rising,
-                "ema_slope_pct": round(ind["slope_pct"], 2),
-                "adx": round(ind["adx"], 1), "adx_trending": trending,
-                "passes": daily_pass,
-            }
-
-        # Funnel verdict
-        passes_step4 = match_score >= 3
-        all_pass = market_ok and passes_step4 and daily_pass
-
-        # ── Auto-tick steps 7-9 from live Kite option chain (per stock) ──
-        # Only fetch for candidates that already pass daily filters — keeps the
-        # scan fast (5-10 chain fetches instead of 20).
-        verify = None
-        if all_pass and INTRADAY and INTRADAY.enabled and hasattr(INTRADAY, "option_chain"):
+    for p in scan["picks"]:
+        sym = p["symbol"]
+        q = live.get(sym) or {}
+        daily = _bp_daily(sym, q) if q.get("ltp") else None
+        chart_ok = bool(daily and daily["above_ema"] and daily["above_vwap"] and daily["st_green"])
+        chain = entry = None
+        ivp, iv_detail = None, "needs Kite option chain"
+        if p["fo_gainer"] and chart_ok and kite_on:
             try:
-                verify = _bullput_verify_from_chain(sym, ltp)
+                chain = _bp_chain(sym, q["ltp"])
+            except Exception as e:
+                chain = {"error": str(e)[:120]}
+            if chain and chain.get("atm_iv"):
+                ivp, iv_detail = _stock_ivp(sym, chain["atm_iv"])
+            try:
+                entry = _bp_entry(sym)
             except Exception:
-                verify = None
-
-        rows.append({
-            "symbol": sym, "chg": round(ch, 2), "ltp": round(ltp, 2),
-            "lot_size": LOT_SIZES.get(sym),
-            "sector": rep_sector[0] if rep_sector else "—",
-            "sector_chg": round(rep_sector[1], 2) if rep_sector else None,
-            "fo_match": {"score": match_score, "filters": match_filters},
-            "daily": daily,
-            "passes_all": all_pass,
-            "verify_auto": verify,     # None = still manual; dict = auto-ticked
-            "links": {
-                "sensibull": f"https://web.sensibull.com/option-chain?tradingsymbol={sym}",
-                "nse_chain": f"https://www.nseindia.com/option-chain?symbol={sym}",
-            },
-        })
-
-    # Rank: passes_all first, then by match_score, then by % change
-    rows.sort(key=lambda r: (
-        r["passes_all"], r["fo_match"]["score"],
-        r["daily"]["passes"] if r["daily"].get("ok") else False,
-        r["chg"]), reverse=True)
+                entry = None
+        chain_ok = bool(chain and "checks" in chain and all(c["ok"] for c in chain["checks"].values()))
+        ivp_ok = None if ivp is None else ivp > BP_IVP_MIN
+        rows.append({**p, "ltp": round(q.get("ltp") or 0, 2), "chg": round(q.get("pct") or 0, 2),
+                     "lot_size": LOT_SIZES.get(sym), "daily": daily, "chart_ok": chart_ok,
+                     "ivp": None if ivp is None else round(ivp), "ivp_ok": ivp_ok, "iv_detail": iv_detail,
+                     "chain": chain, "chain_ok": chain_ok, "entry": entry,
+                     "setup_ok": vix_ok and p["fo_gainer"] and chart_ok and ivp_ok is not False and chain_ok,
+                     "links": {"sensibull": f"https://web.sensibull.com/option-chain?tradingsymbol={sym}"}})
 
     return {
         "ok": True,
         "asOf": (all_idx.get("timestamp", "") or "")[-8:],
-        "market": {
-            "nifty_chg": round(nifty50_chg, 2),
-            "sensex_chg": round(sensex_chg, 2) if sensex_chg is not None else None,
-            "ok": market_ok,
-            "note": ("Both indices positive — proceed." if market_ok
-                     else "Market not positive on both indices — AVOID Bull Put Spread."),
-        },
-        "strong_sectors": sorted(strong_sectors),
-        "n_pass": sum(1 for r in rows if r["passes_all"]),
-        "n_candidates": len(rows),
+        "vix": {"chg": round(vix_chg, 2), "last": vix.get("last"), "ok": vix_ok},
+        "strong_sectors": scan["strong"],
+        "scanned_at": datetime.datetime.fromtimestamp(scan["t"]).strftime("%H:%M"),
+        "next_scan": datetime.datetime.fromtimestamp(scan["t"] + BP_RESCAN_S).strftime("%H:%M"),
+        "kite": kite_on,
+        "n_pass": sum(1 for r in rows if r["setup_ok"]),
         "rows": rows,
     }
 
 
-def cached_bullput():
+def cached_bullput(force=False):
     now = time.time()
-    if _bullput_cache["data"] and now - _bullput_cache["t"] < 45:
+    if not force and _bullput_cache["data"] and now - _bullput_cache["t"] < 45:
         return _bullput_cache["data"]
-    d = build_bullput()
+    d = build_bullput(force)
     _bullput_cache["data"] = d
     _bullput_cache["t"] = now
     return d
@@ -1524,7 +1585,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, body.encode("utf-8"), "application/json")
         if self.path.startswith("/api/bullput"):
             try:
-                rep = cached_bullput()
+                rep = cached_bullput(force="force=1" in self.path)
             except Exception as e:
                 rep = {"ok": False, "error": str(e), "rows": []}
             return self._send(200, json.dumps(rep).encode("utf-8"), "application/json")

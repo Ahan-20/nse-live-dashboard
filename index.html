@@ -616,15 +616,15 @@
     <div style="margin-bottom:12px">
       <div style="color:var(--cyan);font-size:12px;font-weight:700;letter-spacing:1px">📈 BULL PUT SPREAD · STOCK SELECTION FUNNEL</div>
       <div style="color:var(--dim);font-size:10px;margin-top:3px;max-width:840px;line-height:1.55">
-        Automates steps 1–5 of the flowchart: (1) Sensex+Nifty bias gate · (2) NSE gainers · (3) sectoral strength ·
-        (4) F&O universe match (≥3 of 4) · (5) Daily 200 EMA above + slope up + ADX&nbsp;&gt;&nbsp;20.
-        Steps 7–9 (Max Pain · Δ 0.20–0.30 strikes · OI walls) are linked to Sensibull / NSE option chain —
-        NSE blocks those from a server, so they stay a manual click.
+        Abhishek's method: (1) sector index up &gt; 2% · (2) top 3 stocks of that sector · (3) in NSE F&amp;O gainers ·
+        (4) daily price above 200 EMA, above VWAP, Supertrend green · (5) IV% &gt; 60 · (6) India VIX rising ·
+        (7) sell the highest-Put-OI strike at Δ 20–25, Put OI well above Call OI, Max Pain above it ·
+        (8) buy 2 strikes lower · (9) entry: first 15-min high, 5-min break, pullback, turn up.
       </div>
     </div>
     <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
-      <button onclick="runBullPut()" style="background:var(--cyan);color:#050a10;border:none;padding:8px 18px;border-radius:5px;font-weight:700;cursor:pointer;font-family:inherit;font-size:12px;letter-spacing:.5px">SCAN ▶</button>
-      <label style="font-size:11px;color:var(--cyan);cursor:pointer"><input type="checkbox" id="bp-passonly" checked onchange="renderBullPut(_bpData)" style="vertical-align:middle"> ✓ only candidates passing all daily filters</label>
+      <button onclick="runBullPut(true)" style="background:var(--cyan);color:#050a10;border:none;padding:8px 18px;border-radius:5px;font-weight:700;cursor:pointer;font-family:inherit;font-size:12px;letter-spacing:.5px">SCAN ▶</button>
+      <label style="font-size:11px;color:var(--cyan);cursor:pointer"><input type="checkbox" id="bp-passonly" checked onchange="renderBullPut(_bpData)" style="vertical-align:middle"> ✓ only stocks passing every check</label>
       <span id="bp-status" style="font-size:11px;color:var(--dim)"></span>
     </div>
     <div id="bp-results"></div>
@@ -1294,204 +1294,76 @@ function renderLeaderboard(d){
 // ─── BULL PUT SETUP ─────────────────────────────────────────────
 let _bpData = null, _bpTimer = null;
 
-// Per-symbol per-day checklist for the flowchart's manual steps 7-9.
-// Keys: mp (Max Pain ≥ CMP), delta (Sell PE Δ 0.20-0.30 identified),
-//       put (Put OI wall near sell strike), call (Call OI NOT stacked above CMP).
-function bpVerifyKey(sym){ return 'bp_verify_'+sym+'_'+new Date().toISOString().slice(0,10); }
-function bpToggleVerify(sym, field){
-  const k = bpVerifyKey(sym);
-  let st = {};
-  try { st = JSON.parse(localStorage.getItem(k)||'{}'); } catch(e){}
-  st[field] = !st[field];
-  localStorage.setItem(k, JSON.stringify(st));
-  renderBullPut(_bpData);          // re-render so badge updates
-}
-function bpVerifyState(sym){
-  try { return JSON.parse(localStorage.getItem(bpVerifyKey(sym))||'{}'); } catch(e){ return {}; }
-}
-function bpToggleChecklist(sym){
-  const row = document.getElementById('bp-check-'+sym);
-  if(row) row.style.display = row.style.display === 'none' ? 'table-row' : 'none';
-}
-
-async function runBullPut(){
+async function runBullPut(force){
   const status = document.getElementById('bp-status');
-  const out = document.getElementById('bp-results');
-  status.textContent = 'Scanning market + sectors + F&O gainers + daily EMA/ADX…';
+  status.textContent = force ? 'Rescanning sectors…' : 'Refreshing…';
   status.style.color = 'var(--amber)';
-  out.innerHTML = '';
   try{
-    const r = await fetch('/api/bullput', {cache:'no-store'});
+    const r = await fetch('/api/bullput'+(force?'?force=1':''), {cache:'no-store'});
     const d = await r.json();
     if(!d.ok){ status.textContent = d.error || 'Failed'; status.style.color = 'var(--red)'; return; }
-    status.textContent = 'as of ' + (d.asOf || '');
+    status.textContent = `as of ${d.asOf||''} · sectors scanned ${d.scanned_at} · next rescan ${d.next_scan}`;
     status.style.color = 'var(--dim)';
     renderBullPut(d);
   }catch(e){ status.textContent = 'Error: '+e.message; status.style.color = 'var(--red)'; }
-}
-
-function vChecklistRow(r, vState){
-  // The row is hidden by default; the 📋 Verify button toggles it.
-  // Each checkbox reflects (1) Kite auto-verify if available, or (2) user's
-  // manual tick. Ticking overrides the auto value.
-  const auto = r.verify_auto || null;
-  const autoMap = {
-    mp:    auto?.mp,
-    delta: auto?.delta,
-    put:   auto?.put_wall,
-    call:  auto?.call_wall,
-  };
-  const box = (field, num, title, subtitle) => {
-    const manual = vState[field];
-    const autoVal = autoMap[field];
-    // Priority: manual override > auto verdict
-    const on = manual != null ? manual : (autoVal?.ok || false);
-    const autoTag = autoVal ? `<span style="color:${autoVal.ok?'var(--green)':'var(--red)'};font-weight:700;font-size:9px">AUTO ${autoVal.ok?'✓':'✗'}</span> · ` : '';
-    const liveDetail = autoVal?.detail ? `<br><span style="color:var(--cyan);font-size:9px">live: ${autoVal.detail}</span>` : '';
-    return `<label style="display:flex;align-items:flex-start;gap:6px;cursor:pointer;padding:6px 8px;border:1px solid ${on?'rgba(0,255,157,.35)':'var(--border)'};border-radius:4px;background:${on?'rgba(0,255,157,.06)':'#0a1420'};flex:1 1 200px">
-      <input type="checkbox" ${on?'checked':''} onclick="event.stopPropagation();bpToggleVerify('${r.symbol}','${field}')" style="margin-top:2px">
-      <span style="font-size:10px;line-height:1.4;color:${on?'var(--green)':'#a0aec0'}">
-        ${autoTag}<b>Step ${num}. ${title}</b><br>
-        <span style="color:var(--dim);font-size:9px">${subtitle}</span>${liveDetail}
-      </span>
-    </label>`;
-  };
-  const bannerColor = auto ? 'var(--green)' : 'var(--amber)';
-  const bannerText = auto
-    ? '✓ Auto-verified from Kite live option chain · click a box to override'
-    : '📋 Manual verification · check on Sensibull, tick each box once confirmed';
-  return `<tr id="bp-check-${r.symbol}" style="display:none;background:#08131e">
-    <td colspan="8" style="padding:8px 12px 12px 12px">
-      <div style="font-size:10px;color:${bannerColor};margin-bottom:6px">${bannerText}</div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
-        ${box('mp', 7, 'Max Pain ≥ CMP', 'Max Pain price should be AT or ABOVE current market price. Below = bearish drift, no-go.')}
-        ${box('delta', 8, 'Sell PE Δ = 0.20–0.30', 'Identify a PE strike whose Delta is in this range (out-of-the-money enough).')}
-        ${box('put', 9, 'Put OI wall near sell strike', 'Strong Put OI at/below sell strike = support the market makers defend.')}
-        ${box('call', 9, 'Call OI NOT stacked above CMP', 'Heavy Call OI overhead (like NESTLEIND 1450/1500) = resistance ceiling. Skip if present.')}
-      </div>
-      <div style="font-size:9px;color:var(--dim);margin-top:6px">Ticks reset each morning. All 4 green → badge upgrades to ★ FULL PASS 9/9.</div>
-    </td>
-  </tr>`;
 }
 
 function renderBullPut(d){
   if(!d) return;
   _bpData = d;
   const passOnly = document.getElementById('bp-passonly')?.checked;
-  let rows = d.rows;
-  if(passOnly) rows = rows.filter(r=>r.passes_all);
-
-  // Step 1 — Market bias banner
-  const m = d.market;
-  const ok = m.ok;
-  const bias = `<div style="border:1px solid ${ok?'rgba(0,255,157,.4)':'rgba(255,68,102,.4)'};
-      background:${ok?'rgba(0,255,157,.06)':'rgba(255,68,102,.06)'};
-      color:${ok?'var(--green)':'var(--red)'};
-      padding:10px 14px;border-radius:6px;font-size:11px;margin-bottom:10px">
-    <b style="font-size:12px">${ok?'✓ MARKET POSITIVE — PROCEED':'✗ MARKET NEGATIVE — AVOID BULL PUT'}</b>
-    <span style="color:#a0aec0;margin-left:10px">
-      NIFTY 50 ${m.nifty_chg>=0?'+':''}${m.nifty_chg}%  ·  SENSEX ${m.sensex_chg==null?'—':(m.sensex_chg>=0?'+':'')+m.sensex_chg+'%'}
-    </span>
+  const rows = passOnly ? d.rows.filter(r=>r.setup_ok) : d.rows;
+  const tick = (v, t) => `<span title="${t||''}" style="font-weight:700;color:${v===true?'var(--green)':v===false?'var(--red)':'var(--dim)'}">${v===true?'✓':v===false?'✗':'—'}</span>`;
+  const pill = (ok, txt) => `<div style="border:1px solid ${ok?'rgba(0,255,157,.4)':'rgba(255,68,102,.4)'};background:${ok?'rgba(0,255,157,.06)':'rgba(255,68,102,.06)'};color:${ok?'var(--green)':'var(--red)'};padding:8px 12px;border-radius:6px;font-size:11px;flex:1 1 260px">${txt}</div>`;
+  const v = d.vix;
+  const banners = `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+    ${pill(v.ok, `<b>${v.ok?'✓ INDIA VIX RISING':'✗ INDIA VIX NOT RISING — no Bull Put'}</b> &nbsp;<span style="color:#a0aec0">${v.last??'—'} (${v.chg>=0?'+':''}${v.chg}%)</span>`)}
+    ${pill(d.strong_sectors.length>0, d.strong_sectors.length
+        ? '<b>Sectors &gt; 2%:</b> '+d.strong_sectors.map(([s,c])=>`${s} +${c}%`).join(' · ')
+        : '<b>No sector index is up more than 2%</b> — nothing to scan')}
   </div>`;
-
-  // Step 3 — Strong sectors banner
-  const sec = (d.strong_sectors && d.strong_sectors.length)
-    ? '<div style="font-size:10px;color:var(--dim);margin-bottom:10px">Strong sectors (&gt;1%): '
-        + d.strong_sectors.map(s=>`<span style="color:var(--green);margin-right:8px">${s}</span>`).join('')
-        + '</div>'
-    : '<div style="font-size:10px;color:var(--dim);margin-bottom:10px">No sectors strongly up (&gt;1%) right now.</div>';
-
-  const matchDot = (on,label) => `<span title="${label}" style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${on?'var(--green)':'#2a3656'};margin-right:3px;vertical-align:middle"></span>`;
-  const yes = '<span style="color:var(--green);font-weight:700">✓</span>';
-  const no  = '<span style="color:var(--red);font-weight:700">✗</span>';
-  const dash = '<span style="color:var(--dim)">—</span>';
-
+  const entryCell = e => !e ? tick(null)
+    : `<span title="${e.detail}" style="font-size:10px;font-weight:700;color:${e.state==='ENTRY'?'var(--green)':'var(--amber)'}">${e.state==='ENTRY'?'▶ ENTER '+e.at:e.state.replace('WAIT_','wait ').toLowerCase()}</span>`;
   const body = rows.map(r=>{
-    const f = r.fo_match.filters;
-    const da = r.daily;
-    const dot = (k,t) => matchDot(f[k], t);
-    const dailyCell = da.ok
-      ? `<td style="text-align:center;font-size:10px">
-           <span style="color:${da.above_ema?'var(--green)':'var(--red)'}">${da.above_ema?'▲':'▼'} EMA</span>
-           &nbsp;<span style="color:${da.rising_ema?'var(--green)':'var(--red)'}">slope ${da.ema_slope_pct>=0?'+':''}${da.ema_slope_pct}%</span>
-           &nbsp;<span style="color:${da.adx_trending?'var(--green)':'var(--amber)'}">ADX ${da.adx}</span>
-         </td>`
-      : `<td style="text-align:center;color:var(--dim);font-size:10px">no data</td>`;
-    // Steps 7-9 tracker: prefers Kite's auto verdict, falls back to manual ticks.
-    const vKey = 'bp_verify_'+r.symbol+'_'+(new Date().toISOString().slice(0,10));
-    const vState = (()=>{ try { return JSON.parse(localStorage.getItem(vKey)||'{}'); } catch(e){ return {}; }})();
-    const autoV = r.verify_auto || null;
-    // Prefer Kite auto verdict when available; user's manual tick is an override.
-    const vFinal = {
-      mp:    vState.mp    ?? autoV?.mp?.ok,
-      delta: vState.delta ?? autoV?.delta?.ok,
-      put:   vState.put   ?? autoV?.put_wall?.ok,
-      call:  vState.call  ?? autoV?.call_wall?.ok,
-    };
-    const vDone = Object.values(vFinal).filter(Boolean).length;
-    const autoBadge = autoV ? '<span title="Auto-verified from Kite live option chain" style="color:var(--green);font-size:9px;font-weight:700">AUTO</span> ' : '';
-    const verdict = r.passes_all
-      ? (vDone === 4
-          ? `<span style="background:rgba(0,255,157,.22);color:var(--green);border:1px solid rgba(0,255,157,.55);padding:2px 8px;border-radius:3px;font-weight:700;font-size:10px">${autoBadge}★ FULL PASS 9/9</span>`
-          : `<span style="background:rgba(0,229,255,.12);color:var(--cyan);border:1px solid rgba(0,229,255,.35);padding:1px 7px;border-radius:3px;font-weight:700;font-size:10px" title="${autoV?'Kite auto-checked: '+vDone+'/4 pass — click 📋 to review':'Steps 1-5 pass. Steps 7-9 need manual check on Sensibull.'}">${autoBadge}✓ DAILY OK · 7–9 (${vDone}/4)</span>`)
-      : (da.ok && da.passes ? '<span style="color:var(--amber);font-size:10px">daily ✓ · market gated</span>'
-                            : '<span style="color:var(--dim);font-size:10px">—</span>');
-    const tint = r.passes_all ? 'background:rgba(0,255,157,.06)' : '';
-    return `<tr style="cursor:pointer;${tint}" onclick="document.querySelector('.tab[onclick*=backtest]').click();document.getElementById('bt-symbol').value='${r.symbol}';runBacktest();">
-      <td style="font-weight:700;color:#e2e8f0">${r.passes_all?'★ ':''}${r.symbol}</td>
-      <td style="color:var(--green);text-align:right;font-weight:700">+${r.chg}%</td>
-      <td style="color:#a0aec0">${r.sector}</td>
-      <td style="text-align:right;color:${r.sector_chg==null?'var(--dim)':r.sector_chg>=0?'var(--green)':'var(--red)'}">${r.sector_chg==null?'—':(r.sector_chg>=0?'+':'')+r.sector_chg+'%'}</td>
+    const da = r.daily || {}, ch = r.chain, ck = ch?.checks || {};
+    const legs = ch?.sell
+      ? `<span style="font-size:10px">Sell <b>${ch.sell.strike}</b> PE Δ${ch.sell.delta??'?'} ${tick(ck.delta?.ok, ck.delta?.detail)}
+         · OI ${tick(ck.put_oi?.ok, ck.put_oi?.detail)} · MP ${tick(ck.max_pain?.ok, ck.max_pain?.detail)} · ceiling ${tick(ck.ceiling?.ok, ck.ceiling?.detail)}<br>
+         Buy <b>${ch.buy?.strike??'—'}</b> PE${ch.buy?.delta?' Δ'+ch.buy.delta:''}${ch.buy_alt_delta_strike?` <span style="color:var(--dim)">(Δ10–15: ${ch.buy_alt_delta_strike})</span>`:''} · credit ₹${ch.credit??'—'}</span>`
+      : `<span style="font-size:10px;color:var(--dim)">${ch?.error || (!d.kite ? 'Kite off' : r.chart_ok && r.fo_gainer ? '—' : 'gates not met')}</span>`;
+    const log = ch?.sell ? `prefillFromBullPut('${r.symbol}', ${r.lot_size||'null'}, ${ch.sell.strike}, ${ch.buy?.strike??'null'}, ${ch.credit??'null'})`
+                         : `prefillFromBullPut('${r.symbol}', ${r.lot_size||'null'})`;
+    return `<tr style="${r.setup_ok?'background:rgba(0,255,157,.06)':''}">
+      <td style="font-weight:700;color:#e2e8f0">${r.setup_ok?'★ ':''}${r.symbol}</td>
+      <td style="color:#a0aec0;font-size:10px">#${r.rank} ${r.sector} <span style="color:var(--green)">+${r.sector_chg}%</span></td>
+      <td style="text-align:right;color:${r.chg>=0?'var(--green)':'var(--red)'};font-weight:700">${r.chg>=0?'+':''}${r.chg}%</td>
+      <td style="text-align:center">${tick(r.fo_gainer, 'In NSE F&O gainers list')}</td>
+      <td style="text-align:center">${tick(da.above_ema, da.ema200?'200 EMA '+da.ema200:'no data')}</td>
+      <td style="text-align:center">${tick(da.above_vwap, da.vwap?'VWAP '+da.vwap:'VWAP needs Kite')}</td>
+      <td style="text-align:center">${tick(da.st_green, da.st_line?'Supertrend line '+da.st_line:'')}</td>
+      <td style="text-align:center" title="${r.iv_detail}">${r.ivp==null?tick(null):`<span style="color:${r.ivp_ok?'var(--green)':'var(--red)'}">${r.ivp}</span>`}</td>
+      <td>${legs}</td>
+      <td style="text-align:center">${entryCell(r.entry)}</td>
       <td style="text-align:center;white-space:nowrap">
-        ${dot('fo','F&O member')}${dot('fo_gainer','F&O gainer')}${dot('nifty50_gainer','Nifty 50 gainer')}${dot('strong_sector','Strong sector')}
-        <span style="color:#a0aec0;font-size:10px;margin-left:4px">${r.fo_match.score}/4</span>
-      </td>
-      ${dailyCell}
-      <td style="text-align:center">${verdict}</td>
-      <td style="text-align:center;white-space:nowrap">
-        <a onclick="event.stopPropagation()" href="${r.links.sensibull}" target="_blank" rel="noopener" style="color:var(--cyan);font-size:10px;text-decoration:none;margin-right:6px" title="Verify Max Pain ≥ CMP, find Sell-PE Δ 0.20-0.30 strikes, check OI walls">Sensibull ↗</a>
-        <a onclick="event.stopPropagation()" href="${r.links.nse_chain}" target="_blank" rel="noopener" style="color:var(--cyan);font-size:10px;text-decoration:none;margin-right:6px" title="NSE official option chain">NSE ↗</a>
-        <span onclick="event.stopPropagation();bpToggleChecklist('${r.symbol}')" style="color:var(--amber);font-size:10px;cursor:pointer;font-weight:700;margin-right:6px" title="Log Sensibull verification for steps 7-9">📋 Verify</span>
-        <span onclick="event.stopPropagation();prefillFromBullPut('${r.symbol}', ${r.lot_size||'null'})" style="color:var(--purple);font-size:10px;cursor:pointer;font-weight:700" title="Pre-fill Positions form with this stock">📊 Log</span>
-      </td>
-    </tr>
-    ${vChecklistRow(r, vState)}`;
-  }).join('') || `<tr><td colspan="8" style="text-align:center;color:var(--dim);padding:14px">${d.n_candidates===0?'No F&O gainers right now.':'No candidates pass all daily filters. Uncheck the filter to see partial matches.'}</td></tr>`;
+        <a href="${r.links.sensibull}" target="_blank" rel="noopener" style="color:var(--cyan);font-size:10px;text-decoration:none;margin-right:6px">Sensibull ↗</a>
+        <span onclick="${log}" style="color:var(--purple);font-size:10px;cursor:pointer;font-weight:700">📊 Log</span>
+      </td></tr>`;
+  }).join('') || `<tr><td colspan="11" style="text-align:center;color:var(--dim);padding:14px">${d.rows.length?'No stock passes every check yet. Untick the filter to see why each one failed.':'No candidates — no sector is up more than 2% right now.'}</td></tr>`;
 
-  // Prominent honest warning — "daily ok" ≠ "trade"
-  const manualWarn = `<div style="border:1px solid var(--amber);background:rgba(255,179,71,.06);color:#e2e8f0;
-      padding:10px 14px;border-radius:6px;font-size:11px;margin-bottom:10px;line-height:1.55">
-    <b style="color:var(--amber)">⚠ &nbsp; DAILY OK ≠ TRADE</b> &nbsp;
-    "✓ Daily OK" means steps 1–5 (bias · sector · F&O · trend) pass.
-    <b>You still MUST verify on Sensibull</b> before entry:
-    &nbsp;<span style="color:#a0aec0">(7) Max Pain ≥ CMP · (8) Sell PE Δ 0.20–0.30 · (9) Put OI wall near sell strike &amp; Call OI NOT stacked above CMP.</span>
-    <br><span style="color:var(--dim)">Example: a stock passing all 5 technicals can still fail if PCR &lt; 1 with heavy overhead Call OI —
-    that's a bearish OI structure and a NO for Bull Put Spreads.</span>
-  </div>`;
-
-  document.getElementById('bp-results').innerHTML =
-    `${bias}${sec}${manualWarn}
-     <div style="font-size:11px;color:#a0aec0;margin-bottom:8px">
-       <b style="color:var(--cyan)">${d.n_pass}/${d.n_candidates}</b> candidates pass daily filters · click 📋 on a row to log Sensibull checks · auto-refresh 60s · click a row to backtest
-     </div>
-     <div style="max-height:560px;overflow:auto;border:1px solid var(--border);border-radius:6px">
-       <table class="matrix" style="width:100%">
-         <thead><tr>
-           <th title="NSE F&O stock symbol">Stock</th>
-           <th style="text-align:right" title="% change today (live)">Day %</th>
-           <th title="Most representative sector index for this stock">Sector</th>
-           <th style="text-align:right" title="% change of that sector today; >1% = STRONG">Sector %</th>
-           <th style="text-align:center" title="4 filters: F&O member · F&O gainer · Nifty 50 gainer · Strong sector (>1%). Need ≥3 to pass step 4.">F&O Match</th>
-           <th style="text-align:center" title="Step 5: price > 200 EMA  ·  EMA slope (5-day) up  ·  ADX(14) > 20 (trending)">Daily (EMA · slope · ADX)</th>
-           <th style="text-align:center" title="Funnel verdict — green only when market OK + step 4 + step 5 all pass">Funnel</th>
-           <th style="text-align:center" title="Steps 7-9 (Max Pain ≥ CMP · Sell-PE Δ 0.20-0.30 · OI walls) — verify manually on Sensibull. Use 📊 Log to start a position.">Step 7–9 / Log</th>
-         </tr></thead>
-         <tbody>${body}</tbody></table></div>
-     <div style="font-size:10px;color:var(--dim);margin-top:8px">
-       Steps 7–9 (Max Pain ≥ CMP · Sell PE Δ 0.20–0.30 · OI walls below CMP) are not auto-fetched —
-       NSE blocks the option chain from server IPs. Click <b style="color:var(--cyan)">Sensibull ↗</b> on a row to verify those manually before entry.
-       Step 10 (15-min pullback) needs intraday — pending Groww connect.
-     </div>`;
+  document.getElementById('bp-results').innerHTML = `${banners}
+    <div style="font-size:11px;color:#a0aec0;margin-bottom:8px"><b style="color:var(--cyan)">${d.n_pass}/${d.rows.length}</b> pass every check · hover a ✓/✗ for the numbers · page refreshes every 60 s, sectors rescan every 30 min</div>
+    <div style="max-height:560px;overflow:auto;border:1px solid var(--border);border-radius:6px">
+      <table class="matrix" style="width:100%"><thead><tr>
+        <th>Stock</th><th title="Rank by % inside a sector up > 2%">Sector rank</th><th style="text-align:right">Day %</th>
+        <th style="text-align:center" title="Appears in NSE F&O gainers">F&O gainer</th>
+        <th style="text-align:center" title="Daily: price above 200 EMA">200 EMA</th>
+        <th style="text-align:center" title="Price above today's VWAP">VWAP</th>
+        <th style="text-align:center" title="Daily Supertrend (10,3) green">Supertrend</th>
+        <th style="text-align:center" title="IV percentile must be > 60">IV%</th>
+        <th title="Sell = highest Put OI strike, Δ 20–25, Put OI ≥ 1.4× Call OI, Max Pain above it · Buy = 2 strikes lower">Legs (from Kite)</th>
+        <th style="text-align:center" title="First 15-min high → 5-min close above it → pullback to it → turns up">Entry</th>
+        <th style="text-align:center">Log</th>
+      </tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
 // ─── TEF-90 THETA EDGE FILTER ───────────────────────────────────────
@@ -1991,13 +1863,16 @@ function loadAlertsSeen(){
 function saveAlertsSeen(o){ localStorage.setItem(ALERT_KEY, JSON.stringify(o)); }
 
 // When a stock is clicked on the Bull Put tab, populate the form here.
-function prefillFromBullPut(sym, lotSize){
+function prefillFromBullPut(sym, lotSize, sell, buy, credit){
   showTab('positions', [...document.querySelectorAll('.tab')].find(t=>t.textContent.includes('Positions')));
   document.getElementById('pos-form-wrap').open = true;
   document.getElementById('pos-strategy').value = 'bps';
   posStrategyChanged();
   document.getElementById('pos-symbol').value = sym;
   if(lotSize) document.getElementById('pos-lotsize').value = lotSize;
+  if(sell) document.getElementById('pos-leg-sell').value = sell;
+  if(buy) document.getElementById('pos-leg-buy').value = buy;
+  if(credit) document.getElementById('pos-credit').value = credit;
   document.getElementById('pos-entry').value = new Date().toISOString().slice(0,10);
   document.getElementById('pos-symbol').focus();
 }
