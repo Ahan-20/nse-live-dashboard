@@ -831,17 +831,78 @@ def _years_to(expiry):
 
 
 # ── per-stock IV history → IV percentile ─────────────────────────────
-def _stock_ivp(sym, atm_iv, window_days=252):
-    """Record today's ATM IV and return (pct or None, detail). Needs 30 days."""
-    today = datetime.date.today().isoformat()
+def _iv_stock_db():
     con = _iv_db()
     con.execute("CREATE TABLE IF NOT EXISTS iv_stock(date TEXT, underlying TEXT, "
                 "atm_iv REAL, PRIMARY KEY(date, underlying))")
-    con.execute("INSERT OR REPLACE INTO iv_stock VALUES (?,?,?)", (today, sym, atm_iv))
+    return con
+
+
+def _atm_put_ivs(symbols):
+    """{sym: IV} of each stock's at-the-money put, first expiry ≥ 7 days out.
+    Two Kite quote calls cover every F&O stock: spots, then the ATM puts."""
+    spots = {s: q["ltp"] for s, q in _kite_quotes(symbols).items() if q.get("ltp")}
+    if not spots:
+        return {}
+    cutoff = (datetime.date.today() + datetime.timedelta(days=7)).isoformat()
+    puts = {}
+    for r in INTRADAY._nfo_instruments():
+        if r["instrument_type"] == "PE" and r["name"] in spots and r["expiry"] >= cutoff:
+            puts.setdefault(r["name"], []).append(r)
+    pick = {}
+    for s, rows in puts.items():
+        exp = min(r["expiry"] for r in rows)
+        pick[s] = min((r for r in rows if r["expiry"] == exp), key=lambda r: abs(r["strike"] - spots[s]))
+    ids = ["NFO:" + r["tradingsymbol"] for r in pick.values()]
+    ltp = {}
+    for i in range(0, len(ids), 400):
+        qs = "&".join("i=" + urllib.parse.quote(x) for x in ids[i:i + 400])
+        try:
+            data = INTRADAY._get("/quote?" + qs).get("data") or {}
+        except Exception:
+            continue
+        ltp.update({k.split(":", 1)[1]: q.get("last_price") or 0 for k, q in data.items()})
+    out = {}
+    for s, r in pick.items():
+        iv = _put_iv_delta(spots[s], r["strike"], _years_to(r["expiry"]), ltp.get(r["tradingsymbol"], 0))[0]
+        if iv:
+            out[s] = iv
+    return out
+
+
+def record_fo_ivs():
+    """Evening job (cron): save today's ATM IV for every F&O stock. Needs that day's Kite login."""
+    ivs = _atm_put_ivs(sorted(FO_LIST))
+    today = datetime.date.today().isoformat()
+    con = _iv_stock_db()
+    con.executemany("INSERT OR REPLACE INTO iv_stock VALUES (?,?,?)",
+                    [(today, s, v) for s, v in ivs.items()])
     con.commit()
+    con.close()
+    return f"{today}: saved IV for {len(ivs)} of {len(FO_LIST)} F&O stocks" + (
+        "" if ivs else " (Kite not signed in today?)")
+
+
+def _iv_evening_loop():
+    """Each weekday from 4 PM IST, save every F&O stock's IV once. Re-runs are harmless."""
+    done = None
+    while True:
+        ist = datetime.datetime.utcnow() + datetime.timedelta(hours=5, minutes=30)
+        if ist.weekday() < 5 and ist.hour >= 16 and done != ist.date():
+            try:
+                print(record_fo_ivs(), flush=True)
+            except Exception as e:
+                print("IV job failed:", e, flush=True)
+            done = ist.date()
+        time.sleep(600)
+
+
+def _stock_ivp(sym, atm_iv, window_days=252):
+    """(percentile or None, detail) of today's IV against saved evenings. Needs 30."""
+    con = _iv_stock_db()
     past = [r[0] for r in con.execute(
         "SELECT atm_iv FROM iv_stock WHERE underlying=? AND date<? ORDER BY date DESC LIMIT ?",
-        (sym, today, window_days))]
+        (sym, datetime.date.today().isoformat(), window_days))]
     con.close()
     if len(past) < 30:
         return None, f"IV {atm_iv*100:.1f}% · collecting history {len(past)}/30 days — check IV% on Sensibull"
@@ -900,9 +961,6 @@ def _bp_chain(sym, spot):
     def ce(r): return r.get("ce") or {}
     def delta(r): return _put_iv_delta(spot, r["strike"], t, pe(r).get("ltp", 0))[1]
 
-    atm = min(rows, key=lambda r: abs(r["strike"] - spot))
-    atm_iv = _put_iv_delta(spot, atm["strike"], t, pe(atm).get("ltp", 0))[0]
-
     below = [r for r in rows if r["strike"] < spot and pe(r).get("oi", 0) > 0]
     if not below:
         return {"error": "no Put OI below spot"}
@@ -924,7 +982,7 @@ def _bp_chain(sym, spot):
 
     credit = (pe(sell).get("ltp", 0) - pe(buy).get("ltp", 0)) if buy else None
     return {
-        "expiry": chain["expiry"], "atm_iv": atm_iv, "max_pain": mp,
+        "expiry": chain["expiry"], "max_pain": mp,
         "sell": {"strike": sell["strike"], "ltp": pe(sell).get("ltp", 0),
                  "delta": round(sd, 3) if sd else None, "put_oi": p_oi, "call_oi": c_oi},
         "buy": ({"strike": buy["strike"], "ltp": pe(buy).get("ltp", 0),
@@ -1050,8 +1108,9 @@ def build_bullput(force=False):
                 chain = _bp_chain(sym, q["ltp"])
             except Exception as e:
                 chain = {"error": str(e)[:120]}
-            if chain and chain.get("atm_iv"):
-                ivp, iv_detail = _stock_ivp(sym, chain["atm_iv"])
+            iv = _atm_put_ivs([sym]).get(sym)
+            if iv:
+                ivp, iv_detail = _stock_ivp(sym, iv)
             try:
                 entry = _bp_entry(sym)
             except Exception:
@@ -1860,4 +1919,6 @@ def _startup_banner():
 
 if __name__ == "__main__":
     _startup_banner()
+    if INTRADAY and getattr(INTRADAY, "enabled", False):
+        threading.Thread(target=_iv_evening_loop, daemon=True).start()
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
