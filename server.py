@@ -749,7 +749,7 @@ def build_tradefinder(universe):
     rank = {"LONG": 4, "SHORT": 4, "CROSS-UP": 3, "CROSS-DN": 3, "": 0}
     rows.sort(key=lambda r: (rank.get(r["setup"], 0), r["weekly"]["dir"] is not None,
                              abs(r["chg"])), reverse=True)
-    return {"ok": True, "universe": universe, "asOf": (all_idx.get("timestamp", "") or "")[-8:],
+    return {"ok": True, "universe": universe, "asOf": all_idx.get("timestamp", "") or "",
             "data_date": live_date, "rows": rows,
             "intraday_connected": bool(INTRADAY and INTRADAY.enabled),
             "intraday_provider": INTRADAY.name if INTRADAY else "none"}
@@ -1062,7 +1062,7 @@ def build_bullput(force=False):
 
     return {
         "ok": True,
-        "asOf": (all_idx.get("timestamp", "") or "")[-8:],
+        "asOf": all_idx.get("timestamp", "") or "",
         "vix": {"chg": round(vix_chg, 2), "last": vix.get("last"), "ok": vix_ok},
         "strong_sectors": scan["strong"],
         "scanned_at": datetime.datetime.fromtimestamp(scan["t"]).strftime("%H:%M"),
