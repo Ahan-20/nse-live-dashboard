@@ -167,7 +167,7 @@ def run(start, end):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    today = datetime.date(2026, 6, 8)            # pinned (sandbox clock differs)
+    today = datetime.date.today()
     if a and a[0] == "--days":
         end = today
         start = end - datetime.timedelta(days=int(a[1]))
