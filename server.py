@@ -1002,18 +1002,23 @@ def _bp_sector_scan(by_name):
             for r in gainers + losers if r.get("symbol")}
 
     sectors = sorted({s for v in SECTOR_MAP.values() for s in v})
+    # every sector up on the day is ranked so quiet days still show real stocks;
+    # only those above BP_SECTOR_MIN can pass
     strong = [(s, by_name[_sector_index_name(s)]) for s in sectors
-              if by_name.get(_sector_index_name(s), 0) > BP_SECTOR_MIN]
+              if by_name.get(_sector_index_name(s), 0) > 0]
     members = {s: [sym for sym, secs in SECTOR_MAP.items() if s in secs] for s, _ in strong}
     live.update(_kite_quotes({m for ms in members.values() for m in ms}))
 
     picks = []
     for s, sch in sorted(strong, key=lambda x: -x[1]):
-        ranked = sorted((m for m in members[s] if m in live), key=lambda m: -live[m]["pct"])[:3]
+        ranked = sorted((m for m in members[s] if m in live and live[m]["pct"] > 0),
+                        key=lambda m: -live[m]["pct"])[:3]
         for rank, sym in enumerate(ranked, 1):
             picks.append({"symbol": sym, "sector": s, "sector_chg": round(sch, 2),
+                          "sector_ok": sch > BP_SECTOR_MIN,
                           "rank": rank, "fo_gainer": sym in fo_gainers})
-    return {"t": time.time(), "strong": [(s, round(c, 2)) for s, c in strong], "picks": picks,
+    return {"t": time.time(), "strong": [(s, round(c, 2)) for s, c in strong if c > BP_SECTOR_MIN],
+            "picks": picks,
             "fo_gainers": fo_gainers, "live": live}
 
 
@@ -1040,7 +1045,7 @@ def build_bullput(force=False):
         chart_ok = bool(daily and daily["above_ema"] and daily["above_vwap"] and daily["st_green"])
         chain = entry = None
         ivp, iv_detail = None, "needs Kite option chain"
-        if p["fo_gainer"] and chart_ok and kite_on:
+        if p["sector_ok"] and p["fo_gainer"] and chart_ok and kite_on:
             try:
                 chain = _bp_chain(sym, q["ltp"])
             except Exception as e:
@@ -1057,7 +1062,7 @@ def build_bullput(force=False):
                      "lot_size": LOT_SIZES.get(sym), "daily": daily, "chart_ok": chart_ok,
                      "ivp": None if ivp is None else round(ivp), "ivp_ok": ivp_ok, "iv_detail": iv_detail,
                      "chain": chain, "chain_ok": chain_ok, "entry": entry,
-                     "setup_ok": vix_ok and p["fo_gainer"] and chart_ok and ivp_ok is not False and chain_ok,
+                     "setup_ok": vix_ok and p["sector_ok"] and p["fo_gainer"] and chart_ok and ivp_ok is not False and chain_ok,
                      "links": {"sensibull": f"https://web.sensibull.com/option-chain?tradingsymbol={sym}"}})
 
     return {

@@ -1330,12 +1330,12 @@ function renderBullPut(d){
       ? `<span style="font-size:10px">Sell <b>${ch.sell.strike}</b> PE Δ${ch.sell.delta??'?'} ${tick(ck.delta?.ok, ck.delta?.detail)}
          · OI ${tick(ck.put_oi?.ok, ck.put_oi?.detail)} · MP ${tick(ck.max_pain?.ok, ck.max_pain?.detail)} · ceiling ${tick(ck.ceiling?.ok, ck.ceiling?.detail)}<br>
          Buy <b>${ch.buy?.strike??'—'}</b> PE${ch.buy?.delta?' Δ'+ch.buy.delta:''}${ch.buy_alt_delta_strike?` <span style="color:var(--dim)">(Δ10–15: ${ch.buy_alt_delta_strike})</span>`:''} · credit ₹${ch.credit??'—'}</span>`
-      : `<span style="font-size:10px;color:var(--dim)">${ch?.error || (!d.kite ? 'Kite off' : r.chart_ok && r.fo_gainer ? '—' : 'gates not met')}</span>`;
+      : `<span style="font-size:10px;color:var(--dim)">${ch?.error || (!r.sector_ok ? 'sector below 2%' : !d.kite ? 'Kite off' : r.chart_ok && r.fo_gainer ? '—' : 'gates not met')}</span>`;
     const log = ch?.sell ? `prefillFromBullPut('${r.symbol}', ${r.lot_size||'null'}, ${ch.sell.strike}, ${ch.buy?.strike??'null'}, ${ch.credit??'null'})`
                          : `prefillFromBullPut('${r.symbol}', ${r.lot_size||'null'})`;
     return `<tr style="${r.setup_ok?'background:rgba(0,255,157,.06)':''}">
       <td style="font-weight:700;color:#e2e8f0">${r.setup_ok?'★ ':''}${r.symbol}</td>
-      <td style="color:#a0aec0;font-size:10px">#${r.rank} ${r.sector} <span style="color:var(--green)">+${r.sector_chg}%</span></td>
+      <td style="color:#a0aec0;font-size:10px">#${r.rank} ${r.sector} <span style="color:${r.sector_ok?'var(--green)':'var(--red)'}" title="${r.sector_ok?'':'sector is below the 2% gate'}">+${r.sector_chg}%${r.sector_ok?'':' ✗'}</span></td>
       <td style="text-align:right;color:${r.chg>=0?'var(--green)':'var(--red)'};font-weight:700">${r.chg>=0?'+':''}${r.chg}%</td>
       <td style="text-align:center">${tick(r.fo_gainer, 'In NSE F&O gainers list')}</td>
       <td style="text-align:center">${tick(da.above_ema, da.ema200?'200 EMA '+da.ema200:'no data')}</td>
@@ -1348,13 +1348,13 @@ function renderBullPut(d){
         <a href="${r.links.sensibull}" target="_blank" rel="noopener" style="color:var(--cyan);font-size:10px;text-decoration:none;margin-right:6px">Sensibull ↗</a>
         <span onclick="${log}" style="color:var(--purple);font-size:10px;cursor:pointer;font-weight:700">📊 Log</span>
       </td></tr>`;
-  }).join('') || `<tr><td colspan="11" style="text-align:center;color:var(--dim);padding:14px">${d.rows.length?'No stock passes every check yet. Untick the filter to see why each one failed.':'No candidates — no sector is up more than 2% right now.'}</td></tr>`;
+  }).join('') || `<tr><td colspan="11" style="text-align:center;color:var(--dim);padding:14px">${d.rows.length?(d.strong_sectors.length?'No stock passes every check yet.':'No sector is up more than 2%, so nothing qualifies.')+' Untick the filter to see the real top stocks and why each one failed.':'No sector is up today.'}</td></tr>`;
 
   document.getElementById('bp-results').innerHTML = `${banners}
     <div style="font-size:11px;color:#a0aec0;margin-bottom:8px"><b style="color:var(--cyan)">${d.n_pass}/${d.rows.length}</b> pass every check · hover a ✓/✗ for the numbers · page refreshes every 60 s, sectors rescan every 30 min</div>
     <div style="max-height:560px;overflow:auto;border:1px solid var(--border);border-radius:6px">
       <table class="matrix" style="width:100%"><thead><tr>
-        <th>Stock</th><th title="Rank by % inside a sector up > 2%">Sector rank</th><th style="text-align:right">Day %</th>
+        <th>Stock</th><th title="Rank by % inside its sector · a red sector % is below the 2% gate">Sector rank</th><th style="text-align:right">Day %</th>
         <th style="text-align:center" title="Appears in NSE F&O gainers">F&O gainer</th>
         <th style="text-align:center" title="Daily: price above 200 EMA">200 EMA</th>
         <th style="text-align:center" title="Price above today's VWAP">VWAP</th>
