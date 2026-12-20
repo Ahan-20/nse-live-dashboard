@@ -786,6 +786,7 @@ except Exception:
 
 _bullput_cache = {"t": 0.0, "data": None}
 _bp_scan = {"t": 0.0, "data": None}       # sector → top-3 scan, refreshed every 30 min
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))   # server clock is UTC
 BP_RESCAN_S = 1800
 BP_SECTOR_MIN = 2.0                       # sector index must be up > 2 %
 BP_IVP_MIN = 60                           # IV percentile must be > 60
@@ -1129,8 +1130,8 @@ def build_bullput(force=False):
         "asOf": all_idx.get("timestamp", "") or "",
         "vix": {"chg": round(vix_chg, 2), "last": vix.get("last"), "ok": vix_ok},
         "strong_sectors": scan["strong"],
-        "scanned_at": datetime.datetime.fromtimestamp(scan["t"]).strftime("%H:%M"),
-        "next_scan": datetime.datetime.fromtimestamp(scan["t"] + BP_RESCAN_S).strftime("%H:%M"),
+        "scanned_at": datetime.datetime.fromtimestamp(scan["t"], IST).strftime("%H:%M"),
+        "next_scan": datetime.datetime.fromtimestamp(scan["t"] + BP_RESCAN_S, IST).strftime("%H:%M"),
         "kite": kite_on,
         "n_pass": sum(1 for r in rows if r["setup_ok"]),
         "rows": rows,
