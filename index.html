@@ -19,7 +19,7 @@
   .logo-dot{width:10px;height:10px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green);animation:pulse 2s infinite}
   .logo-txt{font-size:16px;font-weight:700;color:var(--cyan);letter-spacing:2px}
   .logo-sub{font-size:10px;color:var(--dim);letter-spacing:1px;margin-top:2px}
-  .header-meta{display:flex;gap:20px;align-items:center}
+  .header-meta{flex-wrap:wrap;display:flex;gap:20px;align-items:center}
   .meta-chip{background:#111d30;border:1px solid var(--border);border-radius:4px;padding:4px 10px;font-size:11px;color:var(--dim)}
   .meta-chip span{color:var(--amber);font-weight:700}
   .live-badge{background:#1a0a0a;border:1px solid var(--red);border-radius:4px;padding:3px 8px;font-size:10px;color:var(--red);animation:blink 1.5s infinite}
@@ -126,7 +126,7 @@
   .step-tag{display:inline-block;background:#1a2744;color:var(--amber);padding:1px 5px;border-radius:2px;font-size:9px;margin-top:4px}
 
   /* TIMEFRAME SWITCHER */
-  .tf-switch{display:flex;gap:0;background:#050a10;border-radius:5px;border:1px solid var(--border);overflow:hidden}
+  .tf-switch{flex-shrink:0;display:flex;gap:0;background:#050a10;border-radius:5px;border:1px solid var(--border);overflow:hidden}
   .tf-btn{padding:4px 12px;font-size:11px;cursor:pointer;color:var(--dim);border:none;background:transparent;font-family:inherit;transition:all .2s;border-right:1px solid var(--border)}
   .tf-btn:last-child{border-right:none}
   .tf-btn.active{background:#1a2744;color:var(--cyan)}
@@ -192,6 +192,7 @@
       <button class="tf-btn active" onclick="setTf('5m',this)">5m</button>
       <button class="tf-btn" onclick="setTf('15m',this)">15m</button>
     </div>
+    <a id="kite-btn" href="/kite/login" title="Sign in to Kite once each trading morning, after 6 AM" style="background:var(--amber);color:#050a10;padding:7px 14px;border-radius:5px;font-size:11px;font-weight:700;text-decoration:none;white-space:nowrap">🔑 KITE LOGIN</a>
     <div class="live-badge">● LIVE</div>
   </div>
 </div>
@@ -1290,6 +1291,18 @@ function renderLeaderboard(d){
          <thead><tr><th>#</th><th>Stock</th>${th('return_pct','Return')}${th('buyhold_return_pct','Buy&Hold')}${th('vs_buyhold','vs B&H')}${th('win_rate','Win%')}${th('trades','Trades')}${th('profit_factor','PF')}${th('max_drawdown_pct','MaxDD')}</tr></thead>
          <tbody>${rows}</tbody></table></div>`;
 }
+
+// ─── KITE LOGIN BUTTON: amber = sign in, green = connected today ───
+async function refreshKiteBtn(){
+  try{
+    const on = (await (await fetch('/api/kite-status', {cache:'no-store'})).json()).on;
+    const b = document.getElementById('kite-btn');
+    b.textContent = on ? '✓ KITE CONNECTED' : '🔑 KITE LOGIN';
+    b.style.background = on ? 'var(--green)' : 'var(--amber)';
+  }catch(e){}
+}
+refreshKiteBtn(); setInterval(refreshKiteBtn, 300000);
+if(location.search.includes('kite=ok')) history.replaceState(null, '', '/');
 
 // ─── BULL PUT SETUP ─────────────────────────────────────────────
 let _bpData = null, _bpTimer = null;

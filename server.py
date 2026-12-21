@@ -1679,13 +1679,16 @@ class Handler(BaseHTTPRequestHandler):
             # Persist so the next server restart still has it.
             _persist_kite_access_token(access)
             os.environ["KITE_ACCESS_TOKEN"] = access
-            html = (b"<html><body style='font-family:sans-serif;background:#0d1b2a;color:#c9d1d9;padding:40px'>"
-                    b"<h2 style='color:#00ff9d'>&#10003; Kite connected</h2>"
-                    b"<p>Access token stored. You can close this tab.</p>"
-                    b"<p>Token expires at ~06:00 IST tomorrow \xe2\x80\x94 revisit "
-                    b"<a style='color:#00e5ff' href='/kite/login'>/kite/login</a> then.</p>"
-                    b"</body></html>")
-            return self._send(200, html, "text/html; charset=utf-8")
+            self.send_response(302)        # straight back to the dashboard
+            self.send_header("Location", "/?kite=ok"); self.end_headers()
+            return
+        if self.path.startswith("/api/kite-status"):
+            try:                           # cheapest call that needs a live login
+                INTRADAY._get("/user/margins/equity", timeout=8)
+                on = True
+            except Exception:
+                on = False
+            return self._send(200, json.dumps({"on": on}).encode(), "application/json")
         if self.path.startswith("/api/tef-watchlist"):
             try:
                 rep = cached_watchlist()
